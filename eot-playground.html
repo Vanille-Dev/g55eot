@@ -1,0 +1,529 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>EOT Playground</title>
+<meta name="claude:search" content="An online playground for the EOT programming language. Write EOT code, press Run and read the output. Dark and light code editor.">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<style>
+:root{--bg:#f6f5fa;--fg:#1c1830;--box:#fff;--line:#d5d0e6;--accent:#6c3fc5;box-sizing:border-box;padding:env(safe-area-inset-top,0) 0 env(safe-area-inset-bottom,0)}
+@media(prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark;--bg:#0d0b1a;--fg:#ebe8f7;--box:#171430;--line:#322c52;--accent:#8a5ce0}}
+:root[data-theme="dark"]{color-scheme:dark;--bg:#0d0b1a;--fg:#ebe8f7;--box:#171430;--line:#322c52;--accent:#8a5ce0}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif;max-width:760px;margin-inline:auto}
+textarea,pre,input{box-sizing:border-box;width:100%;background:var(--box);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:10px;font:14px ui-monospace,monospace}
+pre{min-height:160px;white-space:pre-wrap;overflow-wrap:anywhere}
+button{background:var(--accent);color:#fff;border:0;border-radius:8px;padding:10px 20px;margin:8px 8px 8px 0;font:inherit}
+a{color:var(--accent)}
+</style>
+<h1>EOT Playground</h1>
+<textarea id="code" rows="14" spellcheck="false" autocapitalize="off" autocorrect="off" aria-label="EOT code">ask name "What is your name?"
+show "Hello " + name
+
+func double(n) {
+  return n * 2
+}
+
+for each x in [1, 2, 3] {
+  show double(x)
+}
+</textarea>
+<button id="run">Run</button><button id="stop">Stop</button>
+<pre id="out" aria-live="polite"></pre>
+<input id="answer" placeholder="Answer here, then press Enter" hidden>
+<script>
+const MAX_STEPS = 1e6, MAX_DEPTH = 200, MAX_SIZE = 1e5;
+const $ = (id) => document.getElementById(id);
+const files = new Map();
+let stopped = false, waiting = null, lines = 0, busy = false;
+function add(node) {
+  if (++lines > 500) throw new Error("Too much output");
+  $("out").append(node, "\n");
+}
+const print = (s) => add(String(s));
+function link(url) {
+  const a = document.createElement("a");
+  a.href = a.textContent = url;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  add(a);
+}
+const read = () => new Promise((resolve) => {
+  waiting = resolve;
+  $("answer").hidden = false;
+  $("answer").focus();
+});
+function reply(value) {
+  if (!waiting) return;
+  $("answer").hidden = true;
+  $("answer").value = "";
+  waiting(value);
+  waiting = null;
+}
+// ---------- Lexer ----------
+function lex(src) {
+  const re = /([ \t\r]+|#[^\n]*)|(\n)|("(?:\\.|[^"\\\n])*"|`[^`]*`)|(\d+(?:\.\d+)?)|([A-Za-z_]\w*)|(==|!=|<=|>=|\*\*|\+=|-=|\*=|\/=|[-+*/%<>=()[\]{},:.])/y;
+  const out = [];
+  let line = 1;
+  while (re.lastIndex < src.length) {
+    const m = re.exec(src);
+    if (!m) throw new Error(`Line ${line}: unreadable character`);
+    if (m[1]) continue;
+    const type = m[2] ? "nl" : m[3] ? (m[3][0] === "`" ? "tpl" : "str") : m[4] ? "num" : m[5] ? "name" : "sym";
+    const v = m[3] ? m[3].slice(1, -1).replace(/\\(.)/g, (_, c) => (c === "n" ? "\n" : c))
+      : m[4] ? Number(m[4]) : m[0];
+    out.push({ type, v, line });
+    line += m[0].split("\n").length - 1;
+  }
+  out.push({ type: "end", v: "end of file", line });
+  return out;
+}
+
+// ---------- Suggestions ----------
+const WORDS = ["show", "ask", "open", "wait", "serve", "page", "import", "write", "return", "break", "continue", "repeat", "while", "for", "if", "try", "func", "const", "throw", "asset", "command", "start_bot"];
+function distance(a, b) {
+  let row = [...Array(b.length + 1).keys()];
+  for (let i = 1; i <= a.length; i++) {
+    const next = [i];
+    for (let j = 1; j <= b.length; j++)
+      next[j] = Math.min(next[j - 1] + 1, row[j] + 1, row[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    row = next;
+  }
+  return row[b.length];
+}
+function suggest(word, list) {
+  const best = list.map((w) => [distance(word, w), w]).sort((a, b) => a[0] - b[0])[0];
+  return best && best[0] <= 2 && word.length > 2 ? `. Did you mean "${best[1]}"?` : "";
+}
+
+// ---------- Parser (builds the tree) ----------
+const LEVEL = { or: 1, and: 2, "==": 3, "!=": 3, "<": 4, ">": 4, "<=": 4, ">=": 4, "+": 5, "-": 5, "*": 6, "/": 6, "%": 6, "**": 7 };
+
+function parse(src) {
+  const t = lex(src);
+  let p = 0;
+  const is = (v) => t[p].type !== "str" && t[p].v === v;
+  const fail = (msg) => { throw new Error(`Line ${t[p].line}: ${msg}`); };
+  const eat = (v) => is(v) && ++p;
+  const need = (v) => eat(v) || fail(`expected "${v}"`);
+  const skip = () => { while (eat("\n")); };
+  const name = () => (t[p].type === "name" ? t[p++].v : fail("expected a name"));
+
+  function list(close, item) {
+    const items = [];
+    skip();
+    while (!eat(close)) {
+      items.push(item());
+      skip();
+      if (!eat(",")) { need(close); break; }
+      skip();
+    }
+    return items;
+  }
+  function atom() {
+    const k = t[p];
+    if (k.type === "tpl") {
+      p++;
+      const parts = k.v.split(/\{([^{}\n]+)\}/).map((x, i) => (i % 2 ? parse("show " + x)[0].a : { op: "lit", v: x }));
+      return { op: "template", parts };
+    }
+    if (eat("func")) return { op: "lambda", ...signature() };
+    if (eat("new")) { const n = name(); need("("); return { op: "new", name: n, args: list(")", expr) }; }
+    if (k.type === "num" || k.type === "str") { p++; return { op: "lit", v: k.v }; }
+    if (eat("true")) return { op: "lit", v: true };
+    if (eat("null")) return { op: "lit", v: null };
+    if (eat("false")) return { op: "lit", v: false };
+    if (eat("-")) return { op: "neg", a: postfix() };
+    if (eat("not")) return { op: "not", a: expr(3) };
+    if (eat("random")) return { op: "random", a: postfix() };
+    if (eat("(")) { skip(); const e = expr(); skip(); need(")"); return e; }
+    if (eat("[")) return { op: "list", items: list("]", expr) };
+    if (eat("{")) return { op: "dict", items: list("}", () => { const key = expr(); need(":"); return [key, expr()]; }) };
+    const id = name();
+    if (eat("(")) return { op: "call", name: id, args: list(")", expr), line: k.line };
+    return { op: "var", name: id };
+  }
+  function postfix() {
+    let e = atom();
+    for (;;) {
+      if (eat("[")) { e = { op: "index", a: e, i: expr() }; need("]"); }
+      else if (eat(".")) {
+        const n = name();
+        e = eat("(") ? { op: "method", a: e, name: n, args: list(")", expr) } : { op: "index", a: e, i: { op: "lit", v: n } };
+      } else break;
+    }
+    return e;
+  }
+  function expr(min = 1) {
+    let a = postfix();
+    while (t[p].type !== "str" && Object.hasOwn(LEVEL, t[p].v) && LEVEL[t[p].v] >= min) {
+      const o = t[p++].v;
+      a = { op: "bin", o, a, b: expr(LEVEL[o] + (o === "**" ? 0 : 1)) };
+    }
+    return a;
+  }
+  function block() {
+    need("{");
+    const body = [];
+    skip();
+    while (!eat("}")) {
+      if (t[p].type === "end") fail('missing "}"');
+      body.push(statement());
+      skip();
+    }
+    return body;
+  }
+  function signature() {
+    need("(");
+    const params = list(")", () => ({ name: name(), def: eat("=") ? expr() : null }));
+    return { params, body: block() };
+  }
+  function statement() {
+    const line = t[p].line;
+    const s = (op, rest) => ({ op, line, ...rest });
+    if (eat("throw")) return s("throw", { a: expr() });
+    if (eat("const")) { const n = name(); need("="); return s("const", { name: n, a: expr() }); }
+    if (eat("show")) return s("show", { a: expr() });
+    if (eat("open")) return s("open", { a: expr() });
+    if (eat("wait")) return s("wait", { a: expr() });
+    if (eat("serve")) return s("serve", { a: expr() });
+    if (eat("import")) return s("import", { a: expr() });
+    if (eat("page")) return s("page", { a: expr(), b: expr() });
+    if (eat("asset")) return s("asset", { a: expr(), b: expr() });
+    if (eat("command")) return s("command", { a: expr(), b: expr(), c: expr() });
+    if (eat("start_bot")) return s("start_bot");
+    if (eat("write")) return s("write", { a: expr(), b: expr() });
+    if (eat("ask")) return s("ask", { name: name(), a: expr() });
+    if (eat("return")) return s("return", { a: is("\n") || is("}") ? null : expr() });
+    if (eat("break")) return s("break");
+    if (eat("continue")) return s("continue");
+    if (eat("repeat")) return s("repeat", { a: expr(), body: block() });
+    if (eat("while")) return s("while", { a: expr(), body: block() });
+    if (eat("for")) { eat("each"); const n = name(); need("in"); return s("for", { name: n, a: expr(), body: block() }); }
+    if (eat("if")) {
+      const node = s("if", { a: expr(), body: block(), other: [] });
+      if (eat("else")) node.other = is("if") ? [statement()] : block();
+      return node;
+    }
+    if (eat("try")) { const body = block(); need("catch"); return s("try", { body, name: name(), other: block() }); }
+    if (eat("func")) { const n = name(); return s("func", { name: n, ...signature() }); }
+    if (eat("class")) {
+      const n = name();
+      const body = block();
+      if (body.some((x) => x.op !== "func")) fail("a class can only contain functions");
+      return s("class", { name: n, methods: new Map(body.map((x) => [x.name, x])) });
+    }
+    if (eat("switch")) {
+      const node = s("switch", { a: expr(), cases: [], other: [] });
+      need("{"); skip();
+      while (!eat("}")) {
+        if (eat("default")) node.other = block();
+        else { if (!eat("case")) fail('expected "case"'); node.cases.push([expr(), block()]); }
+        skip();
+      }
+      return node;
+    }
+    const target = expr();
+    for (const o of ["=", "+=", "-=", "*=", "/="]) {
+      if (eat(o)) {
+        if (target.op !== "var" && target.op !== "index") fail("cannot assign to this");
+        return s("set", { o, target, a: expr() });
+      }
+    }
+    if (target.op !== "call" && target.op !== "method") fail("unknown command" + (target.op === "var" ? suggest(target.name, WORDS) : ""));
+    return s("expr", { a: target });
+  }
+
+  const program = [];
+  skip();
+  while (t[p].type !== "end") {
+    program.push(statement());
+    if (!is("\n") && t[p].type !== "end") fail("one command per line");
+    skip();
+  }
+  return program;
+}
+
+// ---------- Interpreter ----------
+const globals = new Map(), funcs = new Map(), imported = new Set();
+let started = Date.now(), steps = 0, depth = 0, server = null, inRequest = false, chain = Promise.resolve(), domain = "localhost";
+const pages = new Map(), assets = new Map(), commands = new Map();
+const BREAK = { kind: "break" }, CONTINUE = { kind: "continue" };
+
+const check = (v) => {
+  if ((typeof v === "string" || Array.isArray(v)) && v.length > MAX_SIZE) throw new Error("Value too big");
+  return v;
+};
+const num = (v) => {
+  if (typeof v !== "number" || !Number.isFinite(v)) throw new Error("Expected a number");
+  return v;
+};
+const text = (v) => v?.fn ? "[function]" : typeof v === "object"
+  ? JSON.stringify(v, (_, x) => (x instanceof Map ? Object.fromEntries(x) : x)) : String(v);
+
+const builtins = {
+  len: (v) => (v instanceof Map ? v.size : v.length),
+  upper: (s) => text(s).toUpperCase(),
+  lower: (s) => text(s).toLowerCase(),
+  split: (s, sep) => text(s).split(text(sep)),
+  join: (l, sep) => l.map(text).join(text(sep)),
+  round: (n) => Math.round(num(n)),
+  sqrt: (n) => num(Math.sqrt(num(n))),
+  min: (...n) => Math.min(...n.map(num)),
+  max: (...n) => Math.max(...n.map(num)),
+  push: (l, v) => { l.push(v); return check(l); },
+  keys: (d) => [...d.keys()],
+  read: (f) => fs.readFileSync(safePath(f, [".txt", ".json"]), "utf8"),
+  secret: (name) => process.env["EOT_" + text(name).toUpperCase()] ?? "",
+  discord: async (message) => {
+    allow("discord");
+    const url = process.env.DISCORD_WEBHOOK || "";
+    if (!url.startsWith("https://discord.com/api/webhooks/")) throw new Error("Set the DISCORD_WEBHOOK variable first");
+    const res = await fetch(url, {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: text(message).slice(0, 2000), allowed_mentions: { parse: [] } }),
+    });
+    return res.ok;
+  },
+  replace: (s, a, b) => check(text(s).replaceAll(text(a), () => text(b))),
+  contains: (box, v) => (box instanceof Map ? box.has(text(v)) : box.includes(v)),
+  trim: (s) => text(s).trim(),
+  sort: (l) => [...l].sort((a, b) => (typeof a === "number" && typeof b === "number" ? a - b : text(a).localeCompare(text(b)))),
+  reverse: (l) => [...l].reverse(),
+  remove: (l, i) => l.splice(position(l, i), 1)[0],
+  number: (v) => num(Number(v)),
+  type: (v) => v === null ? "null" : Array.isArray(v) ? "list" : v instanceof Map ? "dictionary" : typeof v === "string" ? "text" : typeof v,
+  now: () => new Date().toISOString(),
+  between: (a, b) => Math.floor(Math.random() * (num(b) - num(a) + 1)) + a,
+  range: (a, b) => {
+    const size = num(b) - num(a) + 1;
+    if (size > MAX_SIZE) throw new Error("Value too big");
+    return Array.from({ length: Math.max(0, size) }, (_, i) => a + i);
+  },
+  to_json: (v) => text(v),
+  from_json: (s) => JSON.parse(text(s), (_, v) => (v && typeof v === "object" && !Array.isArray(v) ? new Map(Object.entries(v)) : v)),
+  escape: (s) => text(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]),
+  domain_name: (d) => {
+    if (d !== undefined) {
+      if (!/^[a-z0-9.-]+$/i.test(d)) throw new Error("Bad domain name");
+      domain = d.toLowerCase();
+    }
+    return domain;
+  },
+};
+
+builtins.read = (f) => { if (!files.has(f)) throw new Error("No such file: " + f); return files.get(f); };
+for (const n of ["fetch", "secret", "discord"]) builtins[n] = () => { throw new Error(n + " is not available in the browser"); };
+
+function position(box, i) {
+  if (box instanceof Map) return String(i);
+  if ((Array.isArray(box) || typeof box === "string") && Number.isInteger(i) && i >= 0 && i < box.length) return i;
+  throw new Error("Bad index: " + text(i));
+}
+
+async function value(n, scope) {
+  if (++steps > MAX_STEPS) throw new Error("Program too long (infinite loop?)");
+  if (steps % 1000 === 0 && 0 > (Number(process.env.EOT_MEMORY_MB) || 200) * 1048576)
+    throw new Error("Memory limit reached");
+  const limit = 0;
+  if (limit && Date.now() - started > limit * 1000) throw new Error("Time limit reached");
+  const v = (x) => value(x, scope);
+  const all = async (xs) => { const out = []; for (const x of xs) out.push(await v(x)); return out; };
+  switch (n.op) {
+    case "lit": return n.v;
+    case "var": {
+      if (scope.has(n.name)) return scope.get(n.name);
+      if (globals.has(n.name)) return globals.get(n.name);
+      throw new Error("Unknown variable: " + n.name + suggest(n.name, [...scope.keys(), ...globals.keys()]));
+    }
+    case "template": return check((await all(n.parts)).map(text).join(""));
+    case "lambda": return { fn: n, closure: scope };
+    case "new": {
+      const methods = classes.get(n.name);
+      if (!methods) throw new Error("Unknown class: " + n.name);
+      const object = new Map();
+      owners.set(object, methods);
+      if (methods.has("init")) await invoke(methods.get("init"), await all(n.args), "init", new Map([["self", object]]));
+      return object;
+    }
+    case "method": {
+      const object = await v(n.a);
+      const own = object instanceof Map ? object.get(n.name) : null;
+      const method = owners.get(object)?.get(n.name);
+      if (!method && !own?.fn) throw new Error("Unknown method: " + n.name);
+      return method ? invoke(method, await all(n.args), n.name, new Map([["self", object]])) : callFunc(own, await all(n.args));
+    }
+    case "neg": return -num(await v(n.a));
+    case "not": return !(await v(n.a));
+    case "random": return Math.floor(Math.random() * num(await v(n.a))) + 1;
+    case "list": return all(n.items);
+    case "dict": {
+      const d = new Map();
+      for (const [k, x] of n.items) d.set(String(await v(k)), await v(x));
+      return d;
+    }
+    case "index": {
+      const box = await v(n.a), i = position(box, await v(n.i));
+      if (box instanceof Map && !box.has(i)) throw new Error("Unknown key: " + i);
+      return box instanceof Map ? box.get(i) : box[i];
+    }
+    case "bin": {
+      const a = await v(n.a);
+      if (n.o === "and") return Boolean(a && (await v(n.b)));
+      if (n.o === "or") return Boolean(a || (await v(n.b)));
+      const b = await v(n.b);
+      if (n.o === "==") return a === b;
+      if (n.o === "!=") return a !== b;
+      if (n.o === "+") return check(typeof a === "string" || typeof b === "string" ? text(a) + text(b) : num(a) + num(b));
+      if (n.o === "<") return a < b;
+      if (n.o === ">") return a > b;
+      if (n.o === "<=") return a <= b;
+      if (n.o === ">=") return a >= b;
+      num(a); num(b);
+      if (n.o === "**") return num(a ** b);
+      return num(n.o === "-" ? a - b : n.o === "*" ? a * b : n.o === "/" ? a / b : a % b);
+    }
+    case "call": {
+      const args = await all(n.args);
+      const key = n.name.toLowerCase() === "domain_name" ? "domain_name" : n.name;
+      if (Object.hasOwn(builtins, key)) return builtins[key](...args);
+      if (n.name === "map" || n.name === "filter") {
+        const out = [];
+        for (const item of args[0]) {
+          const result = await callFunc(args[1], [item]);
+          if (n.name === "map") out.push(result);
+          else if (result) out.push(item);
+        }
+        return out;
+      }
+      const held = scope.get(n.name) ?? globals.get(n.name);
+      return callFunc(held?.fn ? held : n.name, args);
+    }
+  }
+}
+
+const classes = new Map(), owners = new WeakMap();
+async function invoke(f, args, name, base = []) {
+  const required = f.params.filter((x) => !x.def).length;
+  if (args.length < required || args.length > f.params.length) throw new Error(`Wrong number of values for ${name}`);
+  if (++depth > MAX_DEPTH) throw new Error("Too many nested calls");
+  try {
+    const frame = new Map(base);
+    for (const [i, x] of f.params.entries()) frame.set(x.name, i < args.length ? args[i] : await value(x.def, frame));
+    const signal = await run(f.body, frame);
+    return signal?.kind === "return" ? signal.v : "";
+  } finally { depth--; }
+}
+function callFunc(target, args) {
+  if (target?.fn) return invoke(target.fn, args, "function", target.closure);
+  const f = funcs.get(target);
+  if (!f) throw new Error("Unknown function: " + target + suggest(String(target), [...funcs.keys(), ...Object.keys(builtins)]));
+  return invoke(f, args, target);
+}
+
+const consts = new WeakMap();
+function assign(scope, name, v) {
+  if (consts.get(scope)?.has(name)) throw new Error("Cannot change the constant " + name);
+  scope.set(name, v);
+}
+
+async function exec(n, scope) {
+  const v = (x) => value(x, scope);
+  switch (n.op) {
+    case "show": print(text(await v(n.a))); break;
+    case "expr": await v(n.a); break;
+    case "set": {
+      let x = await v(n.a);
+      if (n.o !== "=") x = await value({ op: "bin", o: n.o[0], a: n.target, b: { op: "lit", v: x } }, scope);
+      if (n.target.op === "var") assign(scope, n.target.name, x);
+      else {
+        const box = await v(n.target.a), i = await v(n.target.i);
+        if (box instanceof Map) box.set(String(i), x);
+        else if (Array.isArray(box)) box[position(box, i)] = x;
+        else throw new Error("Cannot change this value");
+      }
+      break;
+    }
+    case "ask": {
+      if (inRequest) throw new Error("ask cannot be used inside a page");
+      print(text(await v(n.a)));
+      const answer = ((await read()) ?? "").trim();
+      assign(scope, n.name, /^-?\d+(\.\d+)?$/.test(answer) ? Number(answer) : answer);
+      break;
+    }
+    case "class": classes.set(n.name, n.methods); break;
+    case "switch": {
+      const x = await v(n.a);
+      for (const [match, body] of n.cases) if ((await v(match)) === x) return run(body, scope);
+      return run(n.other, scope);
+    }
+    case "const":
+      assign(scope, n.name, await v(n.a));
+      if (!consts.has(scope)) consts.set(scope, new Set());
+      consts.get(scope).add(n.name);
+      break;
+    case "throw": throw new Error(text(await v(n.a)));
+    case "if": return run((await v(n.a)) ? n.body : n.other, scope);
+    case "repeat": case "while": case "for": {
+      const items = n.op === "for" ? await v(n.a) : null;
+      const times = n.op === "repeat" ? num(await v(n.a)) : items ? items.length : Infinity;
+      for (let i = 0; i < times; i++) {
+        if (++steps > MAX_STEPS) throw new Error("Program too long (infinite loop?)");
+        if (n.op === "while" && !(await v(n.a))) break;
+        if (items) assign(scope, n.name, items[i]);
+        const signal = await run(n.body, scope);
+        if (signal === BREAK) break;
+        if (signal && signal !== CONTINUE) return signal;
+      }
+      break;
+    }
+    case "func": funcs.set(n.name, n); break;
+    case "return": return { kind: "return", v: n.a ? await v(n.a) : "" };
+    case "break": return BREAK;
+    case "continue": return CONTINUE;
+    case "try":
+      try { return await run(n.body, scope); }
+      catch (err) {
+        if (steps > MAX_STEPS || stopped) throw err;
+        scope.set(n.name, err.message);
+        return run(n.other, scope);
+      }
+    case "wait": {
+      const ms = Math.min(num(await v(n.a)), 60) * 1000;
+      await new Promise((r) => setTimeout(r, ms));
+      break;
+    }
+    case "write": files.set(text(await v(n.a)), check(text(await v(n.b)))); break;
+    case "import": case "serve": case "page": case "asset": case "command": case "start_bot": throw new Error('"' + n.op + '" is not available in the browser');
+    case "open": {
+      const url = new URL(text(await v(n.a)));
+      if (!["http:", "https:"].includes(url.protocol)) throw new Error("Not a web link");
+      link(url.href);
+      break;
+    }
+  }
+}
+
+async function run(body, scope) {
+  for (const n of body) {
+    try {
+      const signal = await exec(n, scope);
+      if (signal) return signal;
+    } catch (err) {
+      if (!err.message.startsWith("Line ")) err.message = `Line ${n.line}: ${err.message}`;
+      throw err;
+    }
+  }
+}
+
+
+$("answer").onkeydown = (e) => { if (e.key === "Enter") { const v = e.target.value; $("out").append("> " + v + "\n"); reply(v); } };
+$("stop").onclick = () => { stopped = true; reply(""); };
+$("run").onclick = async () => {
+  if (busy) return;
+  busy = true; stopped = false; steps = 0; lines = 0; depth = 0;
+  globals.clear(); funcs.clear(); classes.clear();
+  $("out").textContent = "";
+  try { await run(parse($("code").value), globals); }
+  catch (err) { $("out").append("EOT error: " + err.message); }
+  busy = false;
+};
+</script>

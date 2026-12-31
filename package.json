@@ -1,0 +1,10 @@
+{
+  "name": "g55eot",
+  "version": "1.3.0",
+  "description": "EOT, a small programming language made for fun",
+  "license": "SEE LICENSE IN LICENSE",
+  "main": "eot.js",
+  "bin": { "g55eot": "eot.js" },
+  "engines": { "node": ">=18" },
+  "optionalDependencies": { "discord.js": "^14.0.0" }
+}
